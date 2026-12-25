@@ -169,45 +169,72 @@ export default {
           method: "POST",
           headers: {
             "Authorization": `Bearer ${env.OPENAI_API_KEY}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: env.OPENAI_MODEL || "gpt-4o-mini",
-            messages: [
-              {
-                role: "system",
-                content:
-                  "You are a helpful, safe and creative content assistant. For children's content, use age-appropriate language and themes.",
-              },
-              {
-                role: "user",
-                content: prompt,
-              },
-            ],
-          }),
-        }
-      );
-
-      const result = await response.json() as {
-        choices?: { message?: { content?: string } }[];
-        error?: { message?: string };
-      };
-
-      if (!response.ok) {
-        return json({
-          error: result.error?.message || "AI generation failed",
-        }, 502, origin);
-      }
-
-      return json({
-        success: true,
-        content: result.choices?.[0]?.message?.content || "",
-      }, 200, origin);
-
-    } catch {
-      return json({
-        error: "Something went wrong. Please try again.",
-      }, 500, origin);
-    }
-  },
+type TurnstileCheck = {
+  ok: boolean;
+  reason?: string;
+  errorCodes?: string[];
+  hostname?: string;
 };
+
+async function verifyTurnstile(
+  token: string,
+  secret: string,
+  remoteIp: string
+): Promise<TurnstileCheck> {
+  if (!token) {
+    return { ok: false, reason: "missing-token" };
+  }
+
+  if (!secret) {
+    return { ok: false, reason: "missing-secret" };
+  }
+
+  try {
+    const formData = new FormData();
+    formData.append("secret", secret);
+    formData.append("response", token);
+
+    if (remoteIp) {
+      formData.append("remoteip", remoteIp);
+    }
+
+    const response = await fetch(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      {
+        method: "POST",
+        body: formData
+      }
+    );
+
+    const result = await response.json() as {
+      success?: boolean;
+      hostname?: string;
+      "error-codes"?: string[];
+    };
+
+    if (!response.ok) {
+      return { ok: false, reason: "siteverify-http-error" };
+    }
+
+    if (result.success !== true) {
+      return {
+        ok: false,
+        reason: "turnstile-rejected",
+        errorCodes: result["error-codes"] || []
+      };
+    }
+
+    if (result.hostname !== "michaellife456-maker.github.io") {
+      return {
+        ok: false,
+        reason: "hostname-mismatch",
+        hostname: result.hostname
+      };
+    }
+
+    return { ok: true, hostname: result.hostname };
+
+  } catch {
+    return { ok: false, reason: "siteverify-network-error" };
+  }
+}
