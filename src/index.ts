@@ -32,7 +32,6 @@ function json(data: unknown, status = 200, origin = "") {
   });
 }
 
-// VERIFY CLOUDFLARE TURNSTILE
 async function verifyTurnstile(
   token: string,
   secret: string,
@@ -48,7 +47,6 @@ async function verifyTurnstile(
 
   try {
     const formData = new FormData();
-
     formData.append("secret", secret);
     formData.append("response", token);
 
@@ -71,10 +69,7 @@ async function verifyTurnstile(
     };
 
     if (!response.ok) {
-      return {
-        ok: false,
-        reason: "siteverify-http-error",
-      };
+      return { ok: false, reason: "siteverify-http-error" };
     }
 
     if (result.success !== true) {
@@ -85,10 +80,7 @@ async function verifyTurnstile(
       };
     }
 
-    if (
-      result.hostname !==
-      "michaellife456-maker.github.io"
-    ) {
+    if (result.hostname !== "michaellife456-maker.github.io") {
       return {
         ok: false,
         reason: "hostname-mismatch",
@@ -100,19 +92,13 @@ async function verifyTurnstile(
       ok: true,
       hostname: result.hostname,
     };
-
   } catch {
-    return {
-      ok: false,
-      reason: "siteverify-network-error",
-    };
+    return { ok: false, reason: "siteverify-network-error" };
   }
 }
 
-// MAIN WORKER
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-
     const origin = request.headers.get("Origin") || "";
 
     const allowedOrigins = (env.ALLOWED_ORIGINS || "")
@@ -120,7 +106,6 @@ export default {
       .map((item) => item.trim())
       .filter(Boolean);
 
-    // HANDLE PREFLIGHT REQUESTS
     if (request.method === "OPTIONS") {
       if (!allowedOrigins.includes(origin)) {
         return new Response(null, { status: 403 });
@@ -133,80 +118,100 @@ export default {
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type",
           "Access-Control-Max-Age": "86400",
+          "Vary": "Origin",
         },
       });
     }
 
-    // CHECK ALLOWED ORIGIN
     if (!allowedOrigins.includes(origin)) {
-      return json(
-        { error: "Origin not allowed" },
-        403,
-        origin
-      );
+      return json({ error: "Origin not allowed" }, 403, origin);
     }
 
     const url = new URL(request.url);
 
-    // HEALTH CHECK
-    if (
-      url.pathname === "/health" &&
-      request.method === "GET"
-    ) {
+    if (url.pathname === "/health" && request.method === "GET") {
+      return json({ status: "ok" }, 200, origin);
+    }
+
+    if (url.pathname === "/api/types" && request.method === "GET") {
       return json(
-        { status: "ok" },
+        { types: Object.keys(CONTENT_PROMPTS) },
         200,
         origin
       );
     }
 
-    // AVAILABLE CONTENT TYPES
-    if (
-      url.pathname === "/api/types" &&
-      request.method === "GET"
-    ) {
-      return json(
-        {
-          types: Object.keys(CONTENT_PROMPTS),
-        },
-        200,
-        origin
-      );
+    // Standalone human-verification endpoint.
+    if (url.pathname === "/api/verify" && request.method === "POST") {
+      if (!env.TURNSTILE_SECRET_KEY) {
+        return json(
+          { error: "Security verification is not configured." },
+          500,
+          origin
+        );
+      }
+
+      try {
+        const body = await request.json() as {
+          turnstileToken?: string;
+        };
+
+        const verification = await verifyTurnstile(
+          body.turnstileToken || "",
+          env.TURNSTILE_SECRET_KEY,
+          request.headers.get("CF-Connecting-IP") || ""
+        );
+
+        if (!verification.ok) {
+          return json(
+            {
+              success: false,
+              error: "Security verification failed. Please try again.",
+              diagnostic: verification.reason,
+              errorCodes: verification.errorCodes || [],
+            },
+            403,
+            origin
+          );
+        }
+
+        return json(
+          {
+            success: true,
+            message: "Human verification successful.",
+          },
+          200,
+          origin
+        );
+      } catch {
+        return json(
+          { error: "Invalid verification request." },
+          400,
+          origin
+        );
+      }
     }
 
-    // CHECK API ROUTE
-    if (
-      url.pathname !== "/api/generate" ||
-      request.method !== "POST"
-    ) {
-      return json(
-        { error: "Route not found" },
-        404,
-        origin
-      );
+    // AI generation endpoint.
+    if (url.pathname !== "/api/generate" || request.method !== "POST") {
+      return json({ error: "Route not found" }, 404, origin);
     }
 
-    // CHECK TURNSTILE SECRET
     if (!env.TURNSTILE_SECRET_KEY) {
       return json(
-        {
-          error: "Security verification is not configured",
-        },
+        { error: "Security verification is not configured." },
         500,
         origin
       );
     }
 
     try {
-
-      // READ REQUEST
       const body = await request.json() as {
         type?: string;
         topic?: string;
         turnstileToken?: string;
       };
 
-      // VERIFY TURNSTILE
       const verification = await verifyTurnstile(
         body.turnstileToken || "",
         env.TURNSTILE_SECRET_KEY,
@@ -214,22 +219,18 @@ export default {
       );
 
       if (!verification.ok) {
-
         return json(
           {
             error: "Security verification failed. Please try again.",
             diagnostic: verification.reason,
             errorCodes: verification.errorCodes || [],
-            hostname: verification.hostname || null,
           },
           403,
           origin
         );
       }
 
-      // AI GENERATION IS DELIBERATELY OFF
-      // NO OPENAI REQUEST IS MADE WHILE THIS IS FALSE.
-
+      // Keep AI generation OFF. No OpenAI request is made.
       if (env.AI_GENERATION_ENABLED !== "true") {
         return json(
           {
@@ -242,47 +243,36 @@ export default {
         );
       }
 
-      // CHECK OPENAI API KEY
       if (!env.OPENAI_API_KEY) {
         return json(
-          {
-            error: "AI service is not configured",
-          },
+          { error: "AI service is not configured." },
           500,
           origin
         );
       }
 
-      // CHECK CONTENT TYPE
       const type = body.type || "";
 
       if (!CONTENT_PROMPTS[type]) {
         return json(
-          {
-            error: "Unsupported content type",
-          },
+          { error: "Unsupported content type." },
           400,
           origin
         );
       }
 
-      // CHECK TOPIC
       const topic = body.topic?.trim() || "";
 
       if (!topic || topic.length > 1000) {
         return json(
-          {
-            error: "Enter a topic of up to 1000 characters",
-          },
+          { error: "Enter a topic of up to 1000 characters." },
           400,
           origin
         );
       }
 
-      // BUILD AI PROMPT
       const prompt = buildPrompt(type, topic);
 
-      // SEND REQUEST TO OPENAI
       const response = await fetch(
         "https://api.openai.com/v1/chat/completions",
         {
@@ -293,61 +283,39 @@ export default {
           },
           body: JSON.stringify({
             model: env.OPENAI_MODEL || "gpt-4o-mini",
-            messages: [
-              {
-                role: "user",
-                content: prompt,
-              },
-            ],
+            messages: [{ role: "user", content: prompt }],
           }),
         }
       );
 
       const result = await response.json() as {
         choices?: Array<{
-          message?: {
-            content?: string;
-          };
+          message?: { content?: string };
         }>;
-        error?: {
-          message?: string;
-        };
+        error?: { message?: string };
       };
 
-      // HANDLE OPENAI ERRORS
       if (!response.ok) {
         return json(
-          {
-            error:
-              result.error?.message ||
-              "AI generation failed",
-          },
+          { error: result.error?.message || "AI generation failed." },
           502,
           origin
         );
       }
 
-      // RETURN GENERATED CONTENT
-      const content =
-        result.choices?.[0]?.message?.content || "";
-
       return json(
         {
           success: true,
-          content,
+          content: result.choices?.[0]?.message?.content || "",
         },
         200,
         origin
       );
-
     } catch (error) {
-
       console.error("Worker error:", error);
 
       return json(
-        {
-          error: "Something went wrong. Please try again.",
-        },
+        { error: "Something went wrong. Please try again." },
         500,
         origin
       );
