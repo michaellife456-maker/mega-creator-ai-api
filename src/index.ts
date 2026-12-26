@@ -1,4 +1,9 @@
-import { buildPrompt, CONTENT_PROMPTS } from "./prompts";
+import {
+  buildPrompt,
+  buildConversationPrompt,
+  buildCreationPrompt,
+  CONTENT_PROMPTS
+} from "./prompts";
 
 interface Env {
   OPENAI_API_KEY: string;
@@ -12,7 +17,6 @@ type TurnstileCheck = {
   ok: boolean;
   reason?: string;
   errorCodes?: string[];
-  hostname?: string;
 };
 
 const corsHeaders = {
@@ -37,6 +41,7 @@ async function verifyTurnstile(
   secret: string,
   remoteIp: string
 ): Promise<TurnstileCheck> {
+
   if (!token) {
     return { ok: false, reason: "missing-token" };
   }
@@ -47,6 +52,7 @@ async function verifyTurnstile(
 
   try {
     const formData = new FormData();
+
     formData.append("secret", secret);
     formData.append("response", token);
 
@@ -68,11 +74,7 @@ async function verifyTurnstile(
       "error-codes"?: string[];
     };
 
-    if (!response.ok) {
-      return { ok: false, reason: "siteverify-http-error" };
-    }
-
-    if (result.success !== true) {
+    if (!response.ok || result.success !== true) {
       return {
         ok: false,
         reason: "turnstile-rejected",
@@ -84,21 +86,77 @@ async function verifyTurnstile(
       return {
         ok: false,
         reason: "hostname-mismatch",
-        hostname: result.hostname,
       };
     }
 
-    return {
-      ok: true,
-      hostname: result.hostname,
-    };
+    return { ok: true };
+
   } catch {
-    return { ok: false, reason: "siteverify-network-error" };
+    return {
+      ok: false,
+      reason: "verification-network-error",
+    };
   }
 }
 
+async function callAI(
+  env: Env,
+  prompt: string
+): Promise<string> {
+
+  const response = await fetch(
+    "https://api.openai.com/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${env.OPENAI_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: env.OPENAI_MODEL || "gpt-4o-mini",
+        messages: [
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+      }),
+    }
+  );
+
+  const result = await response.json() as {
+    choices?: Array<{
+      message?: {
+        content?: string;
+      };
+    }>;
+    error?: {
+      message?: string;
+    };
+  };
+
+  if (!response.ok) {
+    throw new Error(
+      result.error?.message || "AI request failed."
+    );
+  }
+
+  const content =
+    result.choices?.[0]?.message?.content || "";
+
+  if (!content.trim()) {
+    throw new Error("The AI returned an empty response.");
+  }
+
+  return content;
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env
+  ): Promise<Response> {
+
     const origin = request.headers.get("Origin") || "";
 
     const allowedOrigins = (env.ALLOWED_ORIGINS || "")
@@ -107,6 +165,7 @@ export default {
       .filter(Boolean);
 
     if (request.method === "OPTIONS") {
+
       if (!allowedOrigins.includes(origin)) {
         return new Response(null, { status: 403 });
       }
@@ -124,93 +183,96 @@ export default {
     }
 
     if (!allowedOrigins.includes(origin)) {
-      return json({ error: "Origin not allowed" }, 403, origin);
+      return json(
+        { error: "Origin not allowed." },
+        403,
+        origin
+      );
     }
 
     const url = new URL(request.url);
 
-    if (url.pathname === "/health" && request.method === "GET") {
-      return json({ status: "ok" }, 200, origin);
-    }
-
-    if (url.pathname === "/api/types" && request.method === "GET") {
+    if (
+      url.pathname === "/health" &&
+      request.method === "GET"
+    ) {
       return json(
-        { types: Object.keys(CONTENT_PROMPTS) },
+        { status: "ok" },
         200,
         origin
       );
     }
 
-    // Standalone human-verification endpoint.
-    if (url.pathname === "/api/verify" && request.method === "POST") {
-      if (!env.TURNSTILE_SECRET_KEY) {
-        return json(
-          { error: "Security verification is not configured." },
-          500,
-          origin
-        );
-      }
-
-      try {
-        const body = await request.json() as {
-          turnstileToken?: string;
-        };
-
-        const verification = await verifyTurnstile(
-          body.turnstileToken || "",
-          env.TURNSTILE_SECRET_KEY,
-          request.headers.get("CF-Connecting-IP") || ""
-        );
-
-        if (!verification.ok) {
-          return json(
-            {
-              success: false,
-              error: "Security verification failed. Please try again.",
-              diagnostic: verification.reason,
-              errorCodes: verification.errorCodes || [],
-            },
-            403,
-            origin
-          );
-        }
-
-        return json(
-          {
-            success: true,
-            message: "Human verification successful.",
-          },
-          200,
-          origin
-        );
-      } catch {
-        return json(
-          { error: "Invalid verification request." },
-          400,
-          origin
-        );
-      }
-    }
-
-    // AI generation endpoint.
-    if (url.pathname !== "/api/generate" || request.method !== "POST") {
-      return json({ error: "Route not found" }, 404, origin);
-    }
-
-    if (!env.TURNSTILE_SECRET_KEY) {
+    if (
+      url.pathname === "/api/types" &&
+      request.method === "GET"
+    ) {
       return json(
-        { error: "Security verification is not configured." },
-        500,
+        {
+          types: Object.keys(CONTENT_PROMPTS),
+          studios: [
+            "All-in-One",
+            "Movies & Films",
+            "Stories",
+            "Drama",
+            "Children",
+            "Nursery Rhymes",
+            "Social Media",
+            "Image Prompts",
+            "Video Prompts",
+            "Voice Studio"
+          ]
+        },
+        200,
+        origin
+      );
+    }
+
+    if (request.method !== "POST") {
+      return json(
+        { error: "Route not found." },
+        404,
+        origin
+      );
+    }
+
+    const validRoutes = [
+      "/api/verify",
+      "/api/conversation",
+      "/api/create",
+      "/api/generate"
+    ];
+
+    if (!validRoutes.includes(url.pathname)) {
+      return json(
+        { error: "Route not found." },
+        404,
         origin
       );
     }
 
     try {
+
       const body = await request.json() as {
         type?: string;
         topic?: string;
+        message?: string;
+        studio?: string;
+        history?: string;
         turnstileToken?: string;
       };
+
+      // HUMAN VERIFICATION
+
+      if (!env.TURNSTILE_SECRET_KEY) {
+        return json(
+          {
+            error: "Security verification is not configured."
+          },
+          500,
+          origin
+        );
+      }
 
       const verification = await verifyTurnstile(
         body.turnstileToken || "",
@@ -221,22 +283,37 @@ export default {
       if (!verification.ok) {
         return json(
           {
+            success: false,
             error: "Security verification failed. Please try again.",
             diagnostic: verification.reason,
-            errorCodes: verification.errorCodes || [],
+            errorCodes: verification.errorCodes || []
           },
           403,
           origin
         );
       }
 
-      // Keep AI generation OFF. No OpenAI request is made.
+      // STANDALONE VERIFICATION
+
+      if (url.pathname === "/api/verify") {
+        return json(
+          {
+            success: true,
+            message: "Human verification successful."
+          },
+          200,
+          origin
+        );
+      }
+
+      // KEEP PAID AI GENERATION DISABLED
+
       if (env.AI_GENERATION_ENABLED !== "true") {
         return json(
           {
             success: false,
             disabled: true,
-            message: "AI generation is currently switched off.",
+            message: "AI generation is currently switched off."
           },
           503,
           origin
@@ -245,80 +322,169 @@ export default {
 
       if (!env.OPENAI_API_KEY) {
         return json(
-          { error: "AI service is not configured." },
+          {
+            error: "AI service is not configured."
+          },
           500,
           origin
         );
       }
 
-      const type = body.type || "";
+      // CENTRAL CONVERSATION INTELLIGENCE
 
-      if (!CONTENT_PROMPTS[type]) {
-        return json(
-          { error: "Unsupported content type." },
-          400,
-          origin
-        );
-      }
+      if (url.pathname === "/api/conversation") {
 
-      const topic = body.topic?.trim() || "";
+        const message = body.message?.trim() || "";
+        const studio = body.studio?.trim() || "All-in-One";
+        const history = body.history?.trim() || "";
 
-      if (!topic || topic.length > 1000) {
-        return json(
-          { error: "Enter a topic of up to 1000 characters." },
-          400,
-          origin
-        );
-      }
-
-      const prompt = buildPrompt(type, topic);
-
-      const response = await fetch(
-        "https://api.openai.com/v1/chat/completions",
-        {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${env.OPENAI_API_KEY}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: env.OPENAI_MODEL || "gpt-4o-mini",
-            messages: [{ role: "user", content: prompt }],
-          }),
+        if (!message || message.length > 1000) {
+          return json(
+            {
+              error: "Enter a message of up to 1000 characters."
+            },
+            400,
+            origin
+          );
         }
-      );
 
-      const result = await response.json() as {
-        choices?: Array<{
-          message?: { content?: string };
-        }>;
-        error?: { message?: string };
-      };
+        if (history.length > 10000) {
+          return json(
+            {
+              error: "Conversation history is too long."
+            },
+            400,
+            origin
+          );
+        }
 
-      if (!response.ok) {
+        const prompt = buildConversationPrompt(
+          message,
+          studio,
+          history
+        );
+
+        const content = await callAI(env, prompt);
+
         return json(
-          { error: result.error?.message || "AI generation failed." },
-          502,
+          {
+            success: true,
+            mode: "conversation",
+            content
+          },
+          200,
+          origin
+        );
+      }
+
+      // CREATIVE PRODUCTION INTELLIGENCE
+
+      if (url.pathname === "/api/create") {
+
+        const message = body.message?.trim() || "";
+        const studio = body.studio?.trim() || "All-in-One";
+        const history = body.history?.trim() || "";
+
+        if (!message || message.length > 1000) {
+          return json(
+            {
+              error: "Enter a request of up to 1000 characters."
+            },
+            400,
+            origin
+          );
+        }
+
+        if (history.length > 10000) {
+          return json(
+            {
+              error: "Conversation history is too long."
+            },
+            400,
+            origin
+          );
+        }
+
+        const prompt = buildCreationPrompt(
+          message,
+          studio,
+          history
+        );
+
+        const content = await callAI(env, prompt);
+
+        return json(
+          {
+            success: true,
+            mode: "creation",
+            content
+          },
+          200,
+          origin
+        );
+      }
+
+      // BACKWARD COMPATIBILITY WITH EXISTING GENERATION
+
+      if (url.pathname === "/api/generate") {
+
+        const type = body.type || "";
+
+        if (!CONTENT_PROMPTS[type]) {
+          return json(
+            {
+              error: "Unsupported content type."
+            },
+            400,
+            origin
+          );
+        }
+
+        const topic = body.topic?.trim() || "";
+
+        if (!topic || topic.length > 1000) {
+          return json(
+            {
+              error: "Enter a topic of up to 1000 characters."
+            },
+            400,
+            origin
+          );
+        }
+
+        const prompt = buildPrompt(type, topic);
+
+        const content = await callAI(env, prompt);
+
+        return json(
+          {
+            success: true,
+            mode: "generation",
+            content
+          },
+          200,
           origin
         );
       }
 
       return json(
-        {
-          success: true,
-          content: result.choices?.[0]?.message?.content || "",
-        },
-        200,
+        { error: "Route not found." },
+        404,
         origin
       );
+
     } catch (error) {
+
       console.error("Worker error:", error);
 
       return json(
-        { error: "Something went wrong. Please try again." },
+        {
+          success: false,
+          error: "Something went wrong. Please try again."
+        },
         500,
         origin
       );
     }
-  },
+  }
 };
