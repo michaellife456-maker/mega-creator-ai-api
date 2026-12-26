@@ -10,6 +10,7 @@ interface Env {
   OPENAI_MODEL: string;
   ALLOWED_ORIGINS: string;
   TURNSTILE_SECRET_KEY: string;
+  SESSION_SIGNING_SECRET: string;
   AI_GENERATION_ENABLED: string;
 }
 
@@ -26,6 +27,7 @@ type RequestBody = {
   studio?: unknown;
   history?: unknown;
   turnstileToken?: unknown;
+  sessionToken?: unknown;
 };
 
 const DEFAULT_MODEL = "gpt-4o-mini";
@@ -33,6 +35,9 @@ const MAX_MESSAGE_LENGTH = 1000;
 const MAX_HISTORY_LENGTH = 10000;
 const MAX_TOKEN_LENGTH = 4096;
 const MAX_OUTPUT_TOKENS = 4000;
+
+const SESSION_DURATION = 24 * 60 * 60;
+const SESSION_AUDIENCE = "mega-creator-ai";
 
 const ALLOWED_HOSTNAME =
   "michaellife456-maker.github.io";
@@ -42,6 +47,8 @@ const TURNSTILE_URL =
 
 const OPENAI_URL =
   "https://api.openai.com/v1/chat/completions";
+
+const encoder = new TextEncoder();
 
 
 function json(
@@ -84,6 +91,178 @@ function getText(value: unknown): string {
   }
 
   return value.trim();
+}
+
+
+function base64UrlEncode(bytes: Uint8Array): string {
+
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+
+function base64UrlDecode(value: string): Uint8Array {
+
+  const base64 = value
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+
+  const padded =
+    base64 + "=".repeat((4 - base64.length % 4) % 4);
+
+  const binary = atob(padded);
+
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return bytes;
+}
+
+
+async function getSigningKey(
+  secret: string
+): Promise<CryptoKey> {
+
+  return crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    {
+      name: "HMAC",
+      hash: "SHA-256"
+    },
+    false,
+    ["sign", "verify"]
+  );
+}
+
+
+async function createSessionToken(
+  secret: string
+): Promise<{
+  token: string;
+  expiresAt: number;
+}> {
+
+  const now = Math.floor(Date.now() / 1000);
+
+  const expiresAt = now + SESSION_DURATION;
+
+  const payload = {
+    aud: SESSION_AUDIENCE,
+    iat: now,
+    exp: expiresAt
+  };
+
+  const payloadPart = base64UrlEncode(
+    encoder.encode(JSON.stringify(payload))
+  );
+
+  const key = await getSigningKey(secret);
+
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(payloadPart)
+  );
+
+  const signaturePart = base64UrlEncode(
+    new Uint8Array(signature)
+  );
+
+  return {
+    token: `${payloadPart}.${signaturePart}`,
+    expiresAt
+  };
+}
+
+
+async function validateSessionToken(
+  token: string,
+  secret: string
+): Promise<boolean> {
+
+  if (
+    !token ||
+    token.length > MAX_TOKEN_LENGTH ||
+    !secret ||
+    secret.length < 32
+  ) {
+    return false;
+  }
+
+  try {
+
+    const parts = token.split(".");
+
+    if (parts.length !== 2) {
+      return false;
+    }
+
+    const [payloadPart, signaturePart] = parts;
+
+    if (!payloadPart || !signaturePart) {
+      return false;
+    }
+
+    const key = await getSigningKey(secret);
+
+    const validSignature =
+      await crypto.subtle.verify(
+        "HMAC",
+        key,
+        base64UrlDecode(signaturePart),
+        encoder.encode(payloadPart)
+      );
+
+    if (!validSignature) {
+      return false;
+    }
+
+    const payloadText = new TextDecoder().decode(
+      base64UrlDecode(payloadPart)
+    );
+
+    const payload = JSON.parse(payloadText) as {
+      aud?: string;
+      iat?: number;
+      exp?: number;
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+
+    if (
+      payload.aud !== SESSION_AUDIENCE ||
+      typeof payload.iat !== "number" ||
+      typeof payload.exp !== "number"
+    ) {
+      return false;
+    }
+
+    if (
+      payload.iat > now + 60 ||
+      payload.exp <= now ||
+      payload.exp - payload.iat !== SESSION_DURATION
+    ) {
+      return false;
+    }
+
+    return true;
+
+  } catch {
+
+    return false;
+  }
 }
 
 
@@ -291,12 +470,6 @@ export default {
 
     /*
     CORS SECURITY
-
-    Requests with an Origin must come from
-    an approved website.
-
-    Requests without an Origin are allowed
-    for direct health checks and server requests.
     */
 
     if (origin && !allowedOrigins.includes(origin)) {
@@ -486,61 +659,58 @@ export default {
 
 
       /*
-      TURNSTILE CONFIGURATION
-      */
+      FIRST-TIME HUMAN VERIFICATION
 
-      if (!env.TURNSTILE_SECRET_KEY) {
-
-        return json(
-          {
-            success: false,
-            error: "Security verification is not configured."
-          },
-          500,
-          origin
-        );
-      }
-
-
-      /*
-      HUMAN VERIFICATION
-      */
-
-      const verification = await verifyTurnstile(
-        getText(body.turnstileToken),
-        env.TURNSTILE_SECRET_KEY,
-        request.headers.get("CF-Connecting-IP") || ""
-      );
-
-      if (!verification.ok) {
-
-        return json(
-          {
-            success: false,
-
-            error:
-              "Security verification failed. Please try again.",
-
-            diagnostic: verification.reason,
-
-            errorCodes: verification.errorCodes || []
-          },
-          403,
-          origin
-        );
-      }
-
-
-      /*
-      STANDALONE VERIFICATION
+      Turnstile is checked only when
+      creating a new verification session.
       */
 
       if (pathname === "/api/verify") {
 
+        if (
+          !env.TURNSTILE_SECRET_KEY ||
+          !env.SESSION_SIGNING_SECRET ||
+          env.SESSION_SIGNING_SECRET.length < 32
+        ) {
+
+          return json(
+            {
+              success: false,
+              error: "Security verification is not configured."
+            },
+            500,
+            origin
+          );
+        }
+
+        const verification = await verifyTurnstile(
+          getText(body.turnstileToken),
+          env.TURNSTILE_SECRET_KEY,
+          request.headers.get("CF-Connecting-IP") || ""
+        );
+
+        if (!verification.ok) {
+
+          return json(
+            {
+              success: false,
+              error: "Security verification failed. Please try again."
+            },
+            403,
+            origin
+          );
+        }
+
+        const session = await createSessionToken(
+          env.SESSION_SIGNING_SECRET
+        );
+
         return json(
           {
             success: true,
-            message: "Human verification successful."
+            message: "Human verification successful.",
+            sessionToken: session.token,
+            expiresAt: session.expiresAt
           },
           200,
           origin
@@ -549,10 +719,48 @@ export default {
 
 
       /*
+      VALIDATE EXISTING 24-HOUR SESSION
+
+      All creative routes must have a
+      valid server-signed session token.
+      */
+
+      if (!env.SESSION_SIGNING_SECRET) {
+
+        return json(
+          {
+            success: false,
+            error: "Security session is not configured."
+          },
+          500,
+          origin
+        );
+      }
+
+      const sessionValid = await validateSessionToken(
+        getText(body.sessionToken),
+        env.SESSION_SIGNING_SECRET
+      );
+
+      if (!sessionValid) {
+
+        return json(
+          {
+            success: false,
+            sessionExpired: true,
+            error: "Your security session has expired. Please verify again."
+          },
+          403,
+          origin
+        );
+      }
+
+
+      /*
       PAID AI GENERATION CONTROL
 
-      All AI routes remain disabled until
-      explicitly enabled by the user.
+      AI remains disabled until you
+      explicitly decide to enable it.
       */
 
       if (env.AI_GENERATION_ENABLED !== "true") {
