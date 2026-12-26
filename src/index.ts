@@ -1,24 +1,9 @@
-
-/*
-=========================================================
-MEGA CREATOR AI
-CLOUDFLARE WORKER BACKEND
-=========================================================
-*/
-
 import {
   buildPrompt,
   buildConversationPrompt,
   buildCreationPrompt,
   CONTENT_PROMPTS
 } from "./prompts";
-
-
-/*
-=========================================================
-ENVIRONMENT CONFIGURATION
-=========================================================
-*/
 
 interface Env {
   OPENAI_API_KEY: string;
@@ -43,15 +28,7 @@ type RequestBody = {
   turnstileToken?: unknown;
 };
 
-
-/*
-=========================================================
-CONFIGURATION
-=========================================================
-*/
-
 const DEFAULT_MODEL = "gpt-4o-mini";
-
 const MAX_MESSAGE_LENGTH = 1000;
 const MAX_HISTORY_LENGTH = 10000;
 const MAX_TOKEN_LENGTH = 4096;
@@ -67,41 +44,38 @@ const OPENAI_URL =
   "https://api.openai.com/v1/chat/completions";
 
 
-/*
-=========================================================
-JSON RESPONSE HANDLER
-=========================================================
-*/
-
 function json(
   data: unknown,
   status = 200,
   origin = ""
 ): Response {
 
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Vary": "Origin"
+  };
+
+  if (origin) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+
+  headers["Access-Control-Allow-Methods"] =
+    "GET, POST, OPTIONS";
+
+  headers["Access-Control-Allow-Headers"] =
+    "Content-Type";
+
   return new Response(
     JSON.stringify(data),
     {
       status,
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "Vary": "Origin"
-      }
+      headers
     }
   );
 }
 
-
-/*
-=========================================================
-TEXT VALIDATION
-=========================================================
-*/
 
 function getText(value: unknown): string {
 
@@ -112,12 +86,6 @@ function getText(value: unknown): string {
   return value.trim();
 }
 
-
-/*
-=========================================================
-TURNSTILE HUMAN VERIFICATION
-=========================================================
-*/
 
 async function verifyTurnstile(
   token: string,
@@ -200,7 +168,7 @@ async function verifyTurnstile(
 
   } catch (error) {
 
-    console.error("Turnstile verification error:", error);
+    console.error("Turnstile error:", error);
 
     return {
       ok: false,
@@ -209,12 +177,6 @@ async function verifyTurnstile(
   }
 }
 
-
-/*
-=========================================================
-OPENAI CONNECTION
-=========================================================
-*/
 
 async function callAI(
   env: Env,
@@ -236,7 +198,6 @@ async function callAI(
       },
 
       body: JSON.stringify({
-
         model: env.OPENAI_MODEL || DEFAULT_MODEL,
 
         messages: [
@@ -247,7 +208,6 @@ async function callAI(
         ],
 
         max_tokens: MAX_OUTPUT_TOKENS,
-
         temperature: 0.8
       }),
 
@@ -291,12 +251,6 @@ async function callAI(
 }
 
 
-/*
-=========================================================
-COMMON INPUT VALIDATION
-=========================================================
-*/
-
 function validateCreativeInput(
   message: string,
   history: string
@@ -318,12 +272,6 @@ function validateCreativeInput(
 }
 
 
-/*
-=========================================================
-MAIN CLOUDFLARE WORKER
-=========================================================
-*/
-
 export default {
 
   async fetch(
@@ -334,19 +282,24 @@ export default {
     const origin =
       request.headers.get("Origin") || "";
 
-    /*
-    ================================================
-    CORS CONFIGURATION
-    ================================================
-    */
-
     const allowedOrigins =
       (env.ALLOWED_ORIGINS || "")
         .split(",")
         .map(item => item.trim())
         .filter(Boolean);
 
-    if (!allowedOrigins.includes(origin)) {
+
+    /*
+    CORS SECURITY
+
+    Requests with an Origin must come from
+    an approved website.
+
+    Requests without an Origin are allowed
+    for direct health checks and server requests.
+    */
+
+    if (origin && !allowedOrigins.includes(origin)) {
 
       return json(
         {
@@ -360,12 +313,16 @@ export default {
 
 
     /*
-    ================================================
     PREFLIGHT REQUEST
-    ================================================
     */
 
     if (request.method === "OPTIONS") {
+
+      if (!origin) {
+        return new Response(null, {
+          status: 403
+        });
+      }
 
       return new Response(
         null,
@@ -384,21 +341,12 @@ export default {
     }
 
 
-    /*
-    ================================================
-    URL CONFIGURATION
-    ================================================
-    */
-
     const url = new URL(request.url);
-
     const pathname = url.pathname;
 
 
     /*
-    ================================================
     HEALTH CHECK
-    ================================================
     */
 
     if (
@@ -420,9 +368,7 @@ export default {
 
 
     /*
-    ================================================
-    AVAILABLE CONTENT TYPES AND STUDIOS
-    ================================================
+    AVAILABLE CONTENT TYPES
     */
 
     if (
@@ -456,9 +402,7 @@ export default {
 
 
     /*
-    ================================================
     POST REQUEST REQUIREMENT
-    ================================================
     */
 
     if (request.method !== "POST") {
@@ -475,9 +419,7 @@ export default {
 
 
     /*
-    ================================================
-    VALID API ROUTES
-    ================================================
+    VALID ROUTES
     */
 
     const validRoutes = [
@@ -500,18 +442,10 @@ export default {
     }
 
 
-    /*
-    ================================================
-    REQUEST PROCESSING
-    ================================================
-    */
-
     try {
 
       /*
-      --------------------------------------------
       READ REQUEST BODY
-      --------------------------------------------
       */
 
       let body: RequestBody;
@@ -552,9 +486,7 @@ export default {
 
 
       /*
-      --------------------------------------------
-      HUMAN VERIFICATION CONFIGURATION
-      --------------------------------------------
+      TURNSTILE CONFIGURATION
       */
 
       if (!env.TURNSTILE_SECRET_KEY) {
@@ -571,21 +503,14 @@ export default {
 
 
       /*
-      --------------------------------------------
-      VERIFY HUMAN USER
-      --------------------------------------------
+      HUMAN VERIFICATION
       */
 
       const verification = await verifyTurnstile(
-
         getText(body.turnstileToken),
-
         env.TURNSTILE_SECRET_KEY,
-
         request.headers.get("CF-Connecting-IP") || ""
-
       );
-
 
       if (!verification.ok) {
 
@@ -607,9 +532,7 @@ export default {
 
 
       /*
-      ================================================
-      STANDALONE VERIFICATION ROUTE
-      ================================================
+      STANDALONE VERIFICATION
       */
 
       if (pathname === "/api/verify") {
@@ -626,19 +549,10 @@ export default {
 
 
       /*
-      ================================================
       PAID AI GENERATION CONTROL
-      ================================================
-      */
 
-      /*
-      AI generation remains disabled unless
-      AI_GENERATION_ENABLED is explicitly set to "true".
-
-      This protection applies to every AI route.
-
-      Human verification can still work while AI
-      generation is disabled.
+      All AI routes remain disabled until
+      explicitly enabled by the user.
       */
 
       if (env.AI_GENERATION_ENABLED !== "true") {
@@ -646,11 +560,8 @@ export default {
         return json(
           {
             success: false,
-
             disabled: true,
-
-            message:
-              "AI generation is currently switched off."
+            message: "AI generation is currently switched off."
           },
           503,
           origin
@@ -659,9 +570,7 @@ export default {
 
 
       /*
-      ================================================
-      OPENAI CONFIGURATION CHECK
-      ================================================
+      OPENAI CONFIGURATION
       */
 
       if (!env.OPENAI_API_KEY) {
@@ -678,9 +587,7 @@ export default {
 
 
       /*
-      ================================================
       CENTRAL CONVERSATION INTELLIGENCE
-      ================================================
       */
 
       if (pathname === "/api/conversation") {
@@ -694,7 +601,6 @@ export default {
         const history =
           getText(body.history);
 
-
         const validationError =
           validateCreativeInput(message, history);
 
@@ -710,7 +616,6 @@ export default {
           );
         }
 
-
         const prompt =
           buildConversationPrompt(
             message,
@@ -718,17 +623,13 @@ export default {
             history
           );
 
-
         const content =
           await callAI(env, prompt);
-
 
         return json(
           {
             success: true,
-
             mode: "conversation",
-
             content
           },
           200,
@@ -738,9 +639,7 @@ export default {
 
 
       /*
-      ================================================
       CREATIVE PRODUCTION INTELLIGENCE
-      ================================================
       */
 
       if (pathname === "/api/create") {
@@ -754,7 +653,6 @@ export default {
         const history =
           getText(body.history);
 
-
         const validationError =
           validateCreativeInput(message, history);
 
@@ -770,7 +668,6 @@ export default {
           );
         }
 
-
         const prompt =
           buildCreationPrompt(
             message,
@@ -778,17 +675,13 @@ export default {
             history
           );
 
-
         const content =
           await callAI(env, prompt);
-
 
         return json(
           {
             success: true,
-
             mode: "creation",
-
             content
           },
           200,
@@ -798,9 +691,7 @@ export default {
 
 
       /*
-      ================================================
       BACKWARD COMPATIBLE GENERATION
-      ================================================
       */
 
       if (pathname === "/api/generate") {
@@ -810,7 +701,6 @@ export default {
 
         const topic =
           getText(body.topic);
-
 
         if (!type || !CONTENT_PROMPTS[type]) {
 
@@ -824,7 +714,6 @@ export default {
           );
         }
 
-
         if (!topic || topic.length > MAX_MESSAGE_LENGTH) {
 
           return json(
@@ -837,21 +726,16 @@ export default {
           );
         }
 
-
         const prompt =
           buildPrompt(type, topic);
-
 
         const content =
           await callAI(env, prompt);
 
-
         return json(
           {
             success: true,
-
             mode: "generation",
-
             content
           },
           200,
@@ -861,9 +745,7 @@ export default {
 
 
       /*
-      ================================================
       UNKNOWN ROUTE
-      ================================================
       */
 
       return json(
@@ -877,24 +759,15 @@ export default {
 
     } catch (error) {
 
-      /*
-      ================================================
-      SAFE ERROR HANDLING
-      ================================================
-      */
-
       console.error(
         "MEGA CREATOR AI Worker error:",
         error
       );
 
-
       return json(
         {
           success: false,
-
-          error:
-            "Something went wrong. Please try again."
+          error: "Something went wrong. Please try again."
         },
         500,
         origin
