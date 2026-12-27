@@ -12,6 +12,9 @@ interface Env {
   TURNSTILE_SECRET_KEY: string;
   SESSION_SIGNING_SECRET: string;
   AI_GENERATION_ENABLED: string;
+
+  SUPABASE_URL: string;
+  SUPABASE_PUBLISHABLE_KEY: string;
 }
 
 type TurnstileCheck = {
@@ -28,6 +31,13 @@ type RequestBody = {
   history?: unknown;
   turnstileToken?: unknown;
   sessionToken?: unknown;
+};
+
+type SupabaseUser = {
+  id: string;
+  email?: string;
+  email_confirmed_at?: string | null;
+  confirmed_at?: string | null;
 };
 
 const DEFAULT_MODEL = "gpt-4o-mini";
@@ -50,7 +60,6 @@ const OPENAI_URL =
 
 const encoder = new TextEncoder();
 
-
 function json(
   data: unknown,
   status = 200,
@@ -72,7 +81,7 @@ function json(
     "GET, POST, OPTIONS";
 
   headers["Access-Control-Allow-Headers"] =
-    "Content-Type";
+    "Content-Type, Authorization";
 
   return new Response(
     JSON.stringify(data),
@@ -83,7 +92,6 @@ function json(
   );
 }
 
-
 function getText(value: unknown): string {
 
   if (typeof value !== "string") {
@@ -92,7 +100,6 @@ function getText(value: unknown): string {
 
   return value.trim();
 }
-
 
 function base64UrlEncode(bytes: Uint8Array): string {
 
@@ -107,7 +114,6 @@ function base64UrlEncode(bytes: Uint8Array): string {
     .replace(/\//g, "_")
     .replace(/=+$/g, "");
 }
-
 
 function base64UrlDecode(value: string): Uint8Array {
 
@@ -129,7 +135,6 @@ function base64UrlDecode(value: string): Uint8Array {
   return bytes;
 }
 
-
 async function getSigningKey(
   secret: string
 ): Promise<CryptoKey> {
@@ -146,7 +151,6 @@ async function getSigningKey(
   );
 }
 
-
 async function createSessionToken(
   secret: string
 ): Promise<{
@@ -155,7 +159,6 @@ async function createSessionToken(
 }> {
 
   const now = Math.floor(Date.now() / 1000);
-
   const expiresAt = now + SESSION_DURATION;
 
   const payload = {
@@ -185,7 +188,6 @@ async function createSessionToken(
     expiresAt
   };
 }
-
 
 async function validateSessionToken(
   token: string,
@@ -260,11 +262,9 @@ async function validateSessionToken(
     return true;
 
   } catch {
-
     return false;
   }
 }
-
 
 async function verifyTurnstile(
   token: string,
@@ -356,6 +356,123 @@ async function verifyTurnstile(
   }
 }
 
+/*
+SUPABASE ACCOUNT AUTHENTICATION
+
+The access token is checked directly with Supabase.
+The user's ID is obtained from Supabase, never from
+a user-supplied request field.
+*/
+
+async function verifySupabaseUser(
+  request: Request,
+  env: Env
+): Promise<{
+  ok: boolean;
+  user?: SupabaseUser;
+  reason?: string;
+}> {
+
+  const authorization =
+    request.headers.get("Authorization") || "";
+
+  if (!authorization.startsWith("Bearer ")) {
+    return {
+      ok: false,
+      reason: "missing-login"
+    };
+  }
+
+  const accessToken =
+    authorization.slice(7).trim();
+
+  if (
+    !accessToken ||
+    accessToken.length > 8192
+  ) {
+    return {
+      ok: false,
+      reason: "invalid-login"
+    };
+  }
+
+  if (
+    !env.SUPABASE_URL ||
+    !env.SUPABASE_PUBLISHABLE_KEY
+  ) {
+    return {
+      ok: false,
+      reason: "authentication-not-configured"
+    };
+  }
+
+  try {
+
+    const baseUrl = env.SUPABASE_URL.replace(/\/+$/, "");
+
+    const response = await fetch(
+      `${baseUrl}/auth/v1/user`,
+      {
+        method: "GET",
+
+        headers: {
+          "apikey": env.SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": `Bearer ${accessToken}`,
+          "Accept": "application/json"
+        },
+
+        signal: AbortSignal.timeout(10000)
+      }
+    );
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        reason: "invalid-login"
+      };
+    }
+
+    const user = await response.json() as SupabaseUser;
+
+    if (
+      !user ||
+      typeof user.id !== "string" ||
+      !user.id
+    ) {
+      return {
+        ok: false,
+        reason: "invalid-login"
+      };
+    }
+
+    if (
+      !user.email_confirmed_at &&
+      !user.confirmed_at
+    ) {
+      return {
+        ok: false,
+        reason: "email-not-verified"
+      };
+    }
+
+    return {
+      ok: true,
+      user
+    };
+
+  } catch (error) {
+
+    console.error(
+      "Supabase authentication error:",
+      error
+    );
+
+    return {
+      ok: false,
+      reason: "authentication-service-error"
+    };
+  }
+}
 
 async function callAI(
   env: Env,
@@ -429,7 +546,6 @@ async function callAI(
   return content.trim();
 }
 
-
 function validateCreativeInput(
   message: string,
   history: string
@@ -450,7 +566,6 @@ function validateCreativeInput(
   return null;
 }
 
-
 export default {
 
   async fetch(
@@ -467,7 +582,6 @@ export default {
         .map(item => item.trim())
         .filter(Boolean);
 
-
     /*
     CORS SECURITY
     */
@@ -479,11 +593,9 @@ export default {
           success: false,
           error: "Origin not allowed."
         },
-        403,
-        origin
+        403
       );
     }
-
 
     /*
     PREFLIGHT REQUEST
@@ -505,7 +617,7 @@ export default {
           headers: {
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
             "Access-Control-Max-Age": "86400",
             "Vary": "Origin"
           }
@@ -513,10 +625,8 @@ export default {
       );
     }
 
-
     const url = new URL(request.url);
     const pathname = url.pathname;
-
 
     /*
     HEALTH CHECK
@@ -538,7 +648,6 @@ export default {
         origin
       );
     }
-
 
     /*
     AVAILABLE CONTENT TYPES
@@ -573,7 +682,6 @@ export default {
       );
     }
 
-
     /*
     POST REQUEST REQUIREMENT
     */
@@ -589,7 +697,6 @@ export default {
         origin
       );
     }
-
 
     /*
     VALID ROUTES
@@ -613,7 +720,6 @@ export default {
         origin
       );
     }
-
 
     try {
 
@@ -657,12 +763,8 @@ export default {
         );
       }
 
-
       /*
       FIRST-TIME HUMAN VERIFICATION
-
-      Turnstile is checked only when
-      creating a new verification session.
       */
 
       if (pathname === "/api/verify") {
@@ -717,15 +819,73 @@ export default {
         );
       }
 
-
       /*
-      VALIDATE EXISTING 24-HOUR SESSION
+      REQUIRE A VERIFIED SUPABASE ACCOUNT
 
-      All creative routes must have a
-      valid server-signed session token.
+      Every creative route checks the real Supabase
+      account before proceeding.
       */
 
-      if (!env.SESSION_SIGNING_SECRET) {
+      const account = await verifySupabaseUser(
+        request,
+        env
+      );
+
+      if (!account.ok) {
+
+        if (account.reason === "email-not-verified") {
+          return json(
+            {
+              success: false,
+              emailVerificationRequired: true,
+              error: "Please verify your email address before using the creative studios."
+            },
+            403,
+            origin
+          );
+        }
+
+        if (account.reason === "authentication-service-error") {
+          return json(
+            {
+              success: false,
+              error: "We could not verify your account. Please try again."
+            },
+            503,
+            origin
+          );
+        }
+
+        if (account.reason === "authentication-not-configured") {
+          return json(
+            {
+              success: false,
+              error: "Account authentication is not configured."
+            },
+            500,
+            origin
+          );
+        }
+
+        return json(
+          {
+            success: false,
+            loginRequired: true,
+            error: "Please sign in with your verified account."
+          },
+          401,
+          origin
+        );
+      }
+
+      /*
+      VALIDATE EXISTING HUMAN-VERIFICATION SESSION
+      */
+
+      if (
+        !env.SESSION_SIGNING_SECRET ||
+        env.SESSION_SIGNING_SECRET.length < 32
+      ) {
 
         return json(
           {
@@ -748,19 +908,17 @@ export default {
           {
             success: false,
             sessionExpired: true,
-            error: "Your security session has expired. Please verify again."
+            error: "Your human-verification session has expired. Please verify again."
           },
           403,
           origin
         );
       }
 
-
       /*
-      PAID AI GENERATION CONTROL
+      AI GENERATION CONTROL
 
-      AI remains disabled until you
-      explicitly decide to enable it.
+      Keep AI switched OFF until explicitly approved.
       */
 
       if (env.AI_GENERATION_ENABLED !== "true") {
@@ -775,7 +933,6 @@ export default {
           origin
         );
       }
-
 
       /*
       OPENAI CONFIGURATION
@@ -792,7 +949,6 @@ export default {
           origin
         );
       }
-
 
       /*
       CENTRAL CONVERSATION INTELLIGENCE
@@ -845,7 +1001,6 @@ export default {
         );
       }
 
-
       /*
       CREATIVE PRODUCTION INTELLIGENCE
       */
@@ -897,9 +1052,8 @@ export default {
         );
       }
 
-
       /*
-      BACKWARD COMPATIBLE GENERATION
+      BACKWARD-COMPATIBLE GENERATION
       */
 
       if (pathname === "/api/generate") {
@@ -950,11 +1104,6 @@ export default {
           origin
         );
       }
-
-
-      /*
-      UNKNOWN ROUTE
-      */
 
       return json(
         {
