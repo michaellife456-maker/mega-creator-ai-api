@@ -15,29 +15,9 @@ interface Env {
 
   SUPABASE_URL: string;
   SUPABASE_PUBLISHABLE_KEY: string;
+
+  BIGDATACLOUD_API_KEY: string;
 }
-
-type CloudflareRequest = Request & {
-  cf?: {
-    country?: string;
-    region?: string;
-    city?: string;
-    colo?: string;
-  };
-};
-
-type LocationCheck = {
-  ok: boolean;
-  countryCode?: string;
-  countryName?: string;
-  reason?: string;
-};
-
-type TurnstileCheck = {
-  ok: boolean;
-  reason?: string;
-  errorCodes?: string[];
-};
 
 type RequestBody = {
   type?: unknown;
@@ -47,6 +27,34 @@ type RequestBody = {
   history?: unknown;
   turnstileToken?: unknown;
   sessionToken?: unknown;
+  latitude?: unknown;
+  longitude?: unknown;
+};
+
+type LocationData = {
+  countryCode: string;
+  countryName: string;
+  state: string;
+  stateCode: string;
+  city: string;
+  town: string;
+  latitude: number;
+  longitude: number;
+  source: "device-gps";
+};
+
+type BdcResponse = {
+  countryCode?: string;
+  countryName?: string;
+  principalSubdivision?: string;
+  principalSubdivisionCode?: string;
+  city?: string;
+  locality?: string;
+};
+
+type TurnstileCheck = {
+  ok: boolean;
+  reason?: string;
 };
 
 type SupabaseUser = {
@@ -54,6 +62,13 @@ type SupabaseUser = {
   email?: string;
   email_confirmed_at?: string | null;
   confirmed_at?: string | null;
+};
+
+type SessionPayload = {
+  aud: string;
+  iat: number;
+  exp: number;
+  location: LocationData;
 };
 
 const DEFAULT_MODEL = "gpt-4o-mini";
@@ -72,6 +87,9 @@ const ALLOWED_HOSTNAME =
 const TURNSTILE_URL =
   "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 
+const BIGDATACLOUD_URL =
+  "https://api-bdc.net/data/reverse-geocode";
+
 const OPENAI_URL =
   "https://api.openai.com/v1/chat/completions";
 
@@ -79,63 +97,18 @@ const encoder = new TextEncoder();
 
 /*
 ==================================================
-AUTOMATIC COUNTRY DETECTION
+AI SAFETY LOCK
 ==================================================
 
-Country is detected using Cloudflare's server-side
-request information.
+AI generation stays disabled during setup and testing.
 
-The country is not supplied by the visitor.
+Changing the Cloudflare environment variable cannot
+activate AI while this constant remains false.
 
-This checks network country, not exact GPS location.
+Do not remove this lock until explicitly approved.
 */
 
-function detectCountry(
-  request: Request
-): LocationCheck {
-
-  const cfRequest = request as CloudflareRequest;
-
-  const countryCode = (
-    cfRequest.cf?.country || ""
-  ).toUpperCase();
-
-  if (
-    !/^[A-Z]{2}$/.test(countryCode) ||
-    countryCode === "XX"
-  ) {
-
-    return {
-      ok: false,
-      reason: "country-unavailable"
-    };
-  }
-
-  try {
-
-    const countryName =
-      new Intl.DisplayNames(
-        ["en"],
-        {
-          type: "region"
-        }
-      ).of(countryCode);
-
-    return {
-      ok: true,
-      countryCode,
-      countryName: countryName || countryCode
-    };
-
-  } catch {
-
-    return {
-      ok: true,
-      countryCode,
-      countryName: countryCode
-    };
-  }
-}
+const AI_GENERATION_ALLOWED = false;
 
 /*
 ==================================================
@@ -148,31 +121,23 @@ function json(
   status = 200,
   origin = ""
 ): Response {
-
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Vary": "Origin"
+    "Vary": "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization"
   };
 
   if (origin) {
     headers["Access-Control-Allow-Origin"] = origin;
   }
 
-  headers["Access-Control-Allow-Methods"] =
-    "GET, POST, OPTIONS";
-
-  headers["Access-Control-Allow-Headers"] =
-    "Content-Type, Authorization";
-
-  return new Response(
-    JSON.stringify(data),
-    {
-      status,
-      headers
-    }
-  );
+  return new Response(JSON.stringify(data), {
+    status,
+    headers
+  });
 }
 
 /*
@@ -182,12 +147,34 @@ TEXT VALIDATION
 */
 
 function getText(value: unknown): string {
-
   if (typeof value !== "string") {
     return "";
   }
 
   return value.trim();
+}
+
+/*
+==================================================
+NUMBER VALIDATION
+==================================================
+*/
+
+function getCoordinate(
+  value: unknown,
+  minimum: number,
+  maximum: number
+): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < minimum ||
+    value > maximum
+  ) {
+    return null;
+  }
+
+  return value;
 }
 
 /*
@@ -199,7 +186,6 @@ BASE64 URL ENCODING
 function base64UrlEncode(
   bytes: Uint8Array
 ): string {
-
   let binary = "";
 
   for (const byte of bytes) {
@@ -215,22 +201,17 @@ function base64UrlEncode(
 function base64UrlDecode(
   value: string
 ): Uint8Array {
-
   const base64 = value
     .replace(/-/g, "+")
     .replace(/_/g, "/");
 
   const padded =
     base64 +
-    "=".repeat(
-      (4 - base64.length % 4) % 4
-    );
+    "=".repeat((4 - base64.length % 4) % 4);
 
   const binary = atob(padded);
 
-  const bytes = new Uint8Array(
-    binary.length
-  );
+  const bytes = new Uint8Array(binary.length);
 
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -248,7 +229,6 @@ SESSION SIGNING KEY
 async function getSigningKey(
   secret: string
 ): Promise<CryptoKey> {
-
   return crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
@@ -263,158 +243,213 @@ async function getSigningKey(
 
 /*
 ==================================================
-CREATE COUNTRY-BOUND SECURITY SESSION
+CREATE LOCATION-BOUND SECURITY SESSION
 ==================================================
 */
 
 async function createSessionToken(
   secret: string,
-  countryCode: string
+  location: LocationData
 ): Promise<{
   token: string;
   expiresAt: number;
 }> {
+  const now = Math.floor(Date.now() / 1000);
+  const expiresAt = now + SESSION_DURATION;
 
-  const now = Math.floor(
-    Date.now() / 1000
-  );
-
-  const expiresAt =
-    now + SESSION_DURATION;
-
-  const payload = {
+  const payload: SessionPayload = {
     aud: SESSION_AUDIENCE,
     iat: now,
     exp: expiresAt,
-    country: countryCode
+    location
   };
 
-  const payloadPart =
-    base64UrlEncode(
-      encoder.encode(
-        JSON.stringify(payload)
-      )
-    );
+  const payloadPart = base64UrlEncode(
+    encoder.encode(JSON.stringify(payload))
+  );
 
-  const key =
-    await getSigningKey(secret);
+  const key = await getSigningKey(secret);
 
-  const signature =
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      encoder.encode(payloadPart)
-    );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode(payloadPart)
+  );
 
-  const signaturePart =
-    base64UrlEncode(
-      new Uint8Array(signature)
-    );
+  const signaturePart = base64UrlEncode(
+    new Uint8Array(signature)
+  );
 
   return {
-    token:
-      `${payloadPart}.${signaturePart}`,
+    token: `${payloadPart}.${signaturePart}`,
     expiresAt
   };
 }
 
 /*
 ==================================================
-VALIDATE COUNTRY-BOUND SECURITY SESSION
+VALIDATE LOCATION-BOUND SECURITY SESSION
 ==================================================
 */
 
 async function validateSessionToken(
   token: string,
-  secret: string,
-  currentCountryCode: string
-): Promise<boolean> {
-
+  secret: string
+): Promise<LocationData | null> {
   if (
     !token ||
     token.length > MAX_TOKEN_LENGTH ||
     !secret ||
-    secret.length < 32 ||
-    !currentCountryCode
+    secret.length < 32
   ) {
-    return false;
+    return null;
   }
 
   try {
-
     const parts = token.split(".");
 
     if (parts.length !== 2) {
-      return false;
+      return null;
     }
 
-    const [
-      payloadPart,
-      signaturePart
-    ] = parts;
+    const [payloadPart, signaturePart] = parts;
 
-    if (
-      !payloadPart ||
-      !signaturePart
-    ) {
-      return false;
+    if (!payloadPart || !signaturePart) {
+      return null;
     }
 
-    const key =
-      await getSigningKey(secret);
+    const key = await getSigningKey(secret);
 
-    const validSignature =
-      await crypto.subtle.verify(
-        "HMAC",
-        key,
-        base64UrlDecode(signaturePart),
-        encoder.encode(payloadPart)
-      );
+    const validSignature = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      base64UrlDecode(signaturePart),
+      encoder.encode(payloadPart)
+    );
 
     if (!validSignature) {
-      return false;
+      return null;
     }
 
-    const payloadText =
+    const payload = JSON.parse(
       new TextDecoder().decode(
         base64UrlDecode(payloadPart)
-      );
+      )
+    ) as SessionPayload;
 
-    const payload =
-      JSON.parse(payloadText) as {
-        aud?: string;
-        iat?: number;
-        exp?: number;
-        country?: string;
-      };
-
-    const now =
-      Math.floor(Date.now() / 1000);
+    const now = Math.floor(Date.now() / 1000);
 
     if (
       payload.aud !== SESSION_AUDIENCE ||
       typeof payload.iat !== "number" ||
       typeof payload.exp !== "number" ||
-      typeof payload.country !== "string"
+      payload.exp <= now ||
+      payload.iat > now + 60 ||
+      payload.exp - payload.iat !== SESSION_DURATION ||
+      !payload.location ||
+      payload.location.source !== "device-gps"
     ) {
-      return false;
+      return null;
     }
+
+    const location = payload.location;
 
     if (
-      payload.country !== currentCountryCode ||
-      payload.iat > now + 60 ||
-      payload.exp <= now ||
-      payload.exp - payload.iat !== SESSION_DURATION
+      !location.countryCode ||
+      !location.countryName ||
+      !location.state ||
+      !location.city ||
+      !Number.isFinite(location.latitude) ||
+      !Number.isFinite(location.longitude)
     ) {
-      return false;
+      return null;
     }
 
-    return true;
-
+    return location;
   } catch {
-
-    return false;
+    return null;
   }
+}
+
+/*
+==================================================
+BIGDATACLOUD GPS REVERSE GEOCODING
+==================================================
+
+The browser must first request device location permission.
+
+The Worker receives the coordinates and asks
+BigDataCloud to resolve the administrative location.
+
+The API key stays inside Cloudflare.
+*/
+
+async function verifyDeviceLocation(
+  latitude: number,
+  longitude: number,
+  env: Env
+): Promise<LocationData | null> {
+  if (!env.BIGDATACLOUD_API_KEY) {
+    throw new Error(
+      "BigDataCloud location service is not configured."
+    );
+  }
+
+  const url = new URL(BIGDATACLOUD_URL);
+
+  url.searchParams.set("latitude", String(latitude));
+  url.searchParams.set("longitude", String(longitude));
+  url.searchParams.set("localityLanguage", "en");
+
+  const response = await fetch(url.toString(), {
+    method: "GET",
+    headers: {
+      "x-bdc-key": env.BIGDATACLOUD_API_KEY,
+      "Accept": "application/json"
+    },
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (!response.ok) {
+    console.error(
+      "BigDataCloud response status:",
+      response.status
+    );
+
+    throw new Error(
+      "Location lookup service is unavailable."
+    );
+  }
+
+  const result = await response.json() as BdcResponse;
+
+  const countryCode = getText(result.countryCode).toUpperCase();
+  const countryName = getText(result.countryName);
+  const state = getText(result.principalSubdivision);
+  const stateCode = getText(result.principalSubdivisionCode);
+  const city = getText(result.city);
+  const town = getText(result.locality);
+
+  if (
+    !/^[A-Z]{2}$/.test(countryCode) ||
+    !countryName ||
+    !state ||
+    (!city && !town)
+  ) {
+    return null;
+  }
+
+  return {
+    countryCode,
+    countryName,
+    state,
+    stateCode,
+    city: city || town,
+    town,
+    latitude,
+    longitude,
+    source: "device-gps"
+  };
 }
 
 /*
@@ -428,15 +463,7 @@ async function verifyTurnstile(
   secret: string,
   remoteIp: string
 ): Promise<TurnstileCheck> {
-
-  if (!token) {
-    return {
-      ok: false,
-      reason: "missing-token"
-    };
-  }
-
-  if (token.length > MAX_TOKEN_LENGTH) {
+  if (!token || token.length > MAX_TOKEN_LENGTH) {
     return {
       ok: false,
       reason: "invalid-token"
@@ -451,7 +478,6 @@ async function verifyTurnstile(
   }
 
   try {
-
     const formData = new FormData();
 
     formData.append("secret", secret);
@@ -461,14 +487,11 @@ async function verifyTurnstile(
       formData.append("remoteip", remoteIp);
     }
 
-    const response = await fetch(
-      TURNSTILE_URL,
-      {
-        method: "POST",
-        body: formData,
-        signal: AbortSignal.timeout(10000)
-      }
-    );
+    const response = await fetch(TURNSTILE_URL, {
+      method: "POST",
+      body: formData,
+      signal: AbortSignal.timeout(10000)
+    });
 
     if (!response.ok) {
       return {
@@ -477,41 +500,26 @@ async function verifyTurnstile(
       };
     }
 
-    const result =
-      await response.json() as {
-        success?: boolean;
-        hostname?: string;
-        "error-codes"?: string[];
-      };
-
-    if (result.success !== true) {
-      return {
-        ok: false,
-        reason: "turnstile-rejected",
-        errorCodes:
-          result["error-codes"] || []
-      };
-    }
+    const result = await response.json() as {
+      success?: boolean;
+      hostname?: string;
+    };
 
     if (
+      result.success !== true ||
       result.hostname !== ALLOWED_HOSTNAME
     ) {
       return {
         ok: false,
-        reason: "hostname-mismatch"
+        reason: "turnstile-rejected"
       };
     }
 
     return {
       ok: true
     };
-
   } catch (error) {
-
-    console.error(
-      "Turnstile error:",
-      error
-    );
+    console.error("Turnstile error:", error);
 
     return {
       ok: false,
@@ -524,11 +532,6 @@ async function verifyTurnstile(
 ==================================================
 SUPABASE ACCOUNT AUTHENTICATION
 ==================================================
-
-The access token is checked directly with Supabase.
-
-The user's ID is obtained from Supabase,
-never from a user-supplied request field.
 */
 
 async function verifySupabaseUser(
@@ -539,28 +542,22 @@ async function verifySupabaseUser(
   user?: SupabaseUser;
   reason?: string;
 }> {
-
   const authorization =
     request.headers.get("Authorization") || "";
 
-  if (
-    !authorization.startsWith("Bearer ")
-  ) {
-
+  if (!authorization.startsWith("Bearer ")) {
     return {
       ok: false,
       reason: "missing-login"
     };
   }
 
-  const accessToken =
-    authorization.slice(7).trim();
+  const accessToken = authorization.slice(7).trim();
 
   if (
     !accessToken ||
     accessToken.length > 8192
   ) {
-
     return {
       ok: false,
       reason: "invalid-login"
@@ -571,7 +568,6 @@ async function verifySupabaseUser(
     !env.SUPABASE_URL ||
     !env.SUPABASE_PUBLISHABLE_KEY
   ) {
-
     return {
       ok: false,
       reason: "authentication-not-configured"
@@ -579,7 +575,6 @@ async function verifySupabaseUser(
   }
 
   try {
-
     const baseUrl =
       env.SUPABASE_URL.replace(/\/+$/, "");
 
@@ -587,17 +582,11 @@ async function verifySupabaseUser(
       `${baseUrl}/auth/v1/user`,
       {
         method: "GET",
-
         headers: {
-          "apikey":
-            env.SUPABASE_PUBLISHABLE_KEY,
-
-          "Authorization":
-            `Bearer ${accessToken}`,
-
+          "apikey": env.SUPABASE_PUBLISHABLE_KEY,
+          "Authorization": `Bearer ${accessToken}`,
           "Accept": "application/json"
         },
-
         signal: AbortSignal.timeout(10000)
       }
     );
@@ -609,26 +598,16 @@ async function verifySupabaseUser(
       };
     }
 
-    const user =
-      await response.json() as SupabaseUser;
+    const user = await response.json() as SupabaseUser;
 
-    if (
-      !user ||
-      typeof user.id !== "string" ||
-      !user.id
-    ) {
-
+    if (!user || typeof user.id !== "string" || !user.id) {
       return {
         ok: false,
         reason: "invalid-login"
       };
     }
 
-    if (
-      !user.email_confirmed_at &&
-      !user.confirmed_at
-    ) {
-
+    if (!user.email_confirmed_at && !user.confirmed_at) {
       return {
         ok: false,
         reason: "email-not-verified"
@@ -639,13 +618,8 @@ async function verifySupabaseUser(
       ok: true,
       user
     };
-
   } catch (error) {
-
-    console.error(
-      "Supabase authentication error:",
-      error
-    );
+    console.error("Supabase authentication error:", error);
 
     return {
       ok: false,
@@ -658,88 +632,66 @@ async function verifySupabaseUser(
 ==================================================
 OPENAI REQUEST
 ==================================================
+
+This function is retained for the future.
+
+The hard AI safety lock above prevents all creative
+routes from reaching this function during testing.
 */
 
 async function callAI(
   env: Env,
   prompt: string
 ): Promise<string> {
-
   if (!env.OPENAI_API_KEY) {
-    throw new Error(
-      "AI service is not configured."
-    );
+    throw new Error("AI service is not configured.");
   }
 
-  const response = await fetch(
-    OPENAI_URL,
-    {
-      method: "POST",
+  const response = await fetch(OPENAI_URL, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${env.OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: env.OPENAI_MODEL || DEFAULT_MODEL,
+      messages: [
+        {
+          role: "user",
+          content: prompt
+        }
+      ],
+      max_tokens: MAX_OUTPUT_TOKENS,
+      temperature: 0.8
+    }),
+    signal: AbortSignal.timeout(120000)
+  });
 
-      headers: {
-        "Authorization":
-          `Bearer ${env.OPENAI_API_KEY}`,
-
-        "Content-Type":
-          "application/json"
-      },
-
-      body: JSON.stringify({
-        model:
-          env.OPENAI_MODEL || DEFAULT_MODEL,
-
-        messages: [
-          {
-            role: "user",
-            content: prompt
-          }
-        ],
-
-        max_tokens: MAX_OUTPUT_TOKENS,
-        temperature: 0.8
-      }),
-
-      signal: AbortSignal.timeout(120000)
-    }
-  );
-
-  const result =
-    await response.json() as {
-      choices?: Array<{
-        message?: {
-          content?: string | null;
-        };
-      }>;
-
-      error?: {
-        message?: string;
+  const result = await response.json() as {
+    choices?: Array<{
+      message?: {
+        content?: string | null;
       };
+    }>;
+    error?: {
+      message?: string;
     };
+  };
 
   if (!response.ok) {
-
     console.error(
       "OpenAI API error:",
-      result.error?.message ||
-      response.status
+      result.error?.message || response.status
     );
 
-    throw new Error(
-      "AI request failed."
-    );
+    throw new Error("AI request failed.");
   }
 
   const content =
     result.choices?.[0]?.message?.content || "";
 
-  if (
-    typeof content !== "string" ||
-    !content.trim()
-  ) {
-
-    throw new Error(
-      "The AI returned an empty response."
-    );
+  if (!content.trim()) {
+    throw new Error("The AI returned an empty response.");
   }
 
   return content.trim();
@@ -755,22 +707,15 @@ function validateCreativeInput(
   message: string,
   history: string
 ): string | null {
-
   if (!message) {
     return "Enter your creative request.";
   }
 
-  if (
-    message.length > MAX_MESSAGE_LENGTH
-  ) {
-
+  if (message.length > MAX_MESSAGE_LENGTH) {
     return "Your request must not exceed 1000 characters.";
   }
 
-  if (
-    history.length > MAX_HISTORY_LENGTH
-  ) {
-
+  if (history.length > MAX_HISTORY_LENGTH) {
     return "Conversation history is too long.";
   }
 
@@ -784,12 +729,10 @@ MAIN CLOUDFLARE WORKER
 */
 
 export default {
-
   async fetch(
     request: Request,
     env: Env
   ): Promise<Response> {
-
     const origin =
       request.headers.get("Origin") || "";
 
@@ -807,7 +750,6 @@ export default {
       origin &&
       !allowedOrigins.includes(origin)
     ) {
-
       return json(
         {
           success: false,
@@ -822,33 +764,22 @@ export default {
     */
 
     if (request.method === "OPTIONS") {
-
       if (!origin) {
         return new Response(null, {
           status: 403
         });
       }
 
-      return new Response(
-        null,
-        {
-          status: 204,
-
-          headers: {
-            "Access-Control-Allow-Origin": origin,
-
-            "Access-Control-Allow-Methods":
-              "GET, POST, OPTIONS",
-
-            "Access-Control-Allow-Headers":
-              "Content-Type, Authorization",
-
-            "Access-Control-Max-Age": "86400",
-
-            "Vary": "Origin"
-          }
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": origin,
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization",
+          "Access-Control-Max-Age": "86400",
+          "Vary": "Origin"
         }
-      );
+      });
     }
 
     const url = new URL(request.url);
@@ -862,7 +793,6 @@ export default {
       pathname === "/health" &&
       request.method === "GET"
     ) {
-
       return json(
         {
           success: true,
@@ -883,14 +813,10 @@ export default {
       pathname === "/api/types" &&
       request.method === "GET"
     ) {
-
       return json(
         {
           success: true,
-
-          types:
-            Object.keys(CONTENT_PROMPTS),
-
+          types: Object.keys(CONTENT_PROMPTS),
           studios: [
             "All-in-One",
             "Movies & Films",
@@ -914,7 +840,6 @@ export default {
     */
 
     if (request.method !== "POST") {
-
       return json(
         {
           success: false,
@@ -937,7 +862,6 @@ export default {
     ];
 
     if (!validRoutes.includes(pathname)) {
-
       return json(
         {
           success: false,
@@ -949,7 +873,6 @@ export default {
     }
 
     try {
-
       /*
       READ REQUEST BODY
       */
@@ -957,7 +880,6 @@ export default {
       let body: RequestBody;
 
       try {
-
         const parsed = await request.json();
 
         if (
@@ -965,7 +887,6 @@ export default {
           typeof parsed !== "object" ||
           Array.isArray(parsed)
         ) {
-
           return json(
             {
               success: false,
@@ -977,9 +898,7 @@ export default {
         }
 
         body = parsed as RequestBody;
-
       } catch {
-
         return json(
           {
             success: false,
@@ -991,22 +910,20 @@ export default {
       }
 
       /*
-      FIRST-TIME HUMAN AND COUNTRY VERIFICATION
+      DEVICE GPS AND HUMAN VERIFICATION
       */
 
       if (pathname === "/api/verify") {
-
         if (
           !env.TURNSTILE_SECRET_KEY ||
           !env.SESSION_SIGNING_SECRET ||
-          env.SESSION_SIGNING_SECRET.length < 32
+          env.SESSION_SIGNING_SECRET.length < 32 ||
+          !env.BIGDATACLOUD_API_KEY
         ) {
-
           return json(
             {
               success: false,
-              error:
-                "Security verification is not configured."
+              error: "Security or location verification is not configured."
             },
             500,
             origin
@@ -1014,22 +931,27 @@ export default {
         }
 
         /*
-        VERIFY COUNTRY FIRST
+        CHECK GPS COORDINATES
         */
 
-        const location =
-          detectCountry(request);
+        const latitude = getCoordinate(
+          body.latitude,
+          -90,
+          90
+        );
 
-        if (!location.ok) {
+        const longitude = getCoordinate(
+          body.longitude,
+          -180,
+          180
+        );
 
+        if (latitude === null || longitude === null) {
           return json(
             {
               success: false,
-
               locationVerificationRequired: true,
-
-              error:
-                "We could not detect your country. Please check your internet connection and try again."
+              error: "Device GPS coordinates are required. Please allow location access and try again."
             },
             403,
             origin
@@ -1040,22 +962,17 @@ export default {
         VERIFY HUMAN
         */
 
-        const verification =
-          await verifyTurnstile(
-            getText(body.turnstileToken),
-            env.TURNSTILE_SECRET_KEY,
-            request.headers.get(
-              "CF-Connecting-IP"
-            ) || ""
-          );
+        const turnstile = await verifyTurnstile(
+          getText(body.turnstileToken),
+          env.TURNSTILE_SECRET_KEY,
+          request.headers.get("CF-Connecting-IP") || ""
+        );
 
-        if (!verification.ok) {
-
+        if (!turnstile.ok) {
           return json(
             {
               success: false,
-              error:
-                "Security verification failed. Please try again."
+              error: "Security verification failed. Please try again."
             },
             403,
             origin
@@ -1063,36 +980,49 @@ export default {
         }
 
         /*
-        CREATE COUNTRY-BOUND SESSION
+        RESOLVE DEVICE LOCATION
         */
 
-        const session =
-          await createSessionToken(
-            env.SESSION_SIGNING_SECRET,
-            location.countryCode!
+        const location = await verifyDeviceLocation(
+          latitude,
+          longitude,
+          env
+        );
+
+        if (!location) {
+          return json(
+            {
+              success: false,
+              locationVerificationRequired: true,
+              error: "We could not verify your country, state and city from your device location. Please try again in an area with a better GPS signal."
+            },
+            403,
+            origin
           );
+        }
+
+        /*
+        CREATE SIGNED LOCATION SESSION
+        */
+
+        const session = await createSessionToken(
+          env.SESSION_SIGNING_SECRET,
+          location
+        );
 
         return json(
           {
             success: true,
-
-            message:
-              "Human and country verification successful.",
-
-            sessionToken:
-              session.token,
-
-            expiresAt:
-              session.expiresAt,
-
-            countryCode:
-              location.countryCode,
-
-            countryName:
-              location.countryName,
-
-            locationSource:
-              "network"
+            message: "Human and device location verification successful.",
+            sessionToken: session.token,
+            expiresAt: session.expiresAt,
+            countryCode: location.countryCode,
+            countryName: location.countryName,
+            state: location.state,
+            stateCode: location.stateCode,
+            city: location.city,
+            town: location.town,
+            locationSource: "device-gps"
           },
           200,
           origin
@@ -1100,64 +1030,43 @@ export default {
       }
 
       /*
-      REQUIRE A VERIFIED SUPABASE ACCOUNT
-
-      Every creative route checks the real
-      Supabase account before proceeding.
+      VERIFY SUPABASE ACCOUNT
       */
 
-      const account =
-        await verifySupabaseUser(
-          request,
-          env
-        );
+      const account = await verifySupabaseUser(
+        request,
+        env
+      );
 
       if (!account.ok) {
-
-        if (
-          account.reason === "email-not-verified"
-        ) {
-
+        if (account.reason === "email-not-verified") {
           return json(
             {
               success: false,
-
               emailVerificationRequired: true,
-
-              error:
-                "Please verify your email address before using the creative studios."
+              error: "Please verify your email address before using the creative studios."
             },
             403,
             origin
           );
         }
 
-        if (
-          account.reason === "authentication-service-error"
-        ) {
-
+        if (account.reason === "authentication-service-error") {
           return json(
             {
               success: false,
-
-              error:
-                "We could not verify your account. Please try again."
+              error: "We could not verify your account. Please try again."
             },
             503,
             origin
           );
         }
 
-        if (
-          account.reason === "authentication-not-configured"
-        ) {
-
+        if (account.reason === "authentication-not-configured") {
           return json(
             {
               success: false,
-
-              error:
-                "Account authentication is not configured."
+              error: "Account authentication is not configured."
             },
             500,
             origin
@@ -1167,11 +1076,8 @@ export default {
         return json(
           {
             success: false,
-
             loginRequired: true,
-
-            error:
-              "Please sign in with your verified account."
+            error: "Please sign in with your verified account."
           },
           401,
           origin
@@ -1186,13 +1092,10 @@ export default {
         !env.SESSION_SIGNING_SECRET ||
         env.SESSION_SIGNING_SECRET.length < 32
       ) {
-
         return json(
           {
             success: false,
-
-            error:
-              "Security session is not configured."
+            error: "Security session is not configured."
           },
           500,
           origin
@@ -1200,51 +1103,21 @@ export default {
       }
 
       /*
-      VERIFY CURRENT COUNTRY
+      VALIDATE SIGNED GPS LOCATION SESSION
       */
 
-      const currentLocation =
-        detectCountry(request);
+      const verifiedLocation = await validateSessionToken(
+        getText(body.sessionToken),
+        env.SESSION_SIGNING_SECRET
+      );
 
-      if (!currentLocation.ok) {
-
+      if (!verifiedLocation) {
         return json(
           {
             success: false,
-
-            locationVerificationRequired: true,
-
-            error:
-              "Your country could not be verified. Please try again."
-          },
-          403,
-          origin
-        );
-      }
-
-      /*
-      VALIDATE COUNTRY-BOUND SESSION
-      */
-
-      const sessionValid =
-        await validateSessionToken(
-          getText(body.sessionToken),
-          env.SESSION_SIGNING_SECRET,
-          currentLocation.countryCode!
-        );
-
-      if (!sessionValid) {
-
-        return json(
-          {
-            success: false,
-
             sessionExpired: true,
-
             locationVerificationRequired: true,
-
-            error:
-              "Your security session is invalid, expired or associated with a different network country. Please verify again."
+            error: "Your location verification session is invalid or expired. Please verify your device location again."
           },
           403,
           origin
@@ -1252,24 +1125,15 @@ export default {
       }
 
       /*
-      AI GENERATION CONTROL
-
-      KEEP AI SWITCHED OFF UNTIL
-      EXPLICITLY APPROVED.
+      AI GENERATION SAFETY LOCK
       */
 
-      if (
-        env.AI_GENERATION_ENABLED !== "true"
-      ) {
-
+      if (!AI_GENERATION_ALLOWED) {
         return json(
           {
             success: false,
-
             disabled: true,
-
-            message:
-              "AI generation is currently switched off."
+            message: "AI generation is currently switched off."
           },
           503,
           origin
@@ -1277,17 +1141,26 @@ export default {
       }
 
       /*
-      OPENAI CONFIGURATION
+      FUTURE AI CONFIGURATION CHECK
       */
 
-      if (!env.OPENAI_API_KEY) {
-
+      if (env.AI_GENERATION_ENABLED !== "true") {
         return json(
           {
             success: false,
+            disabled: true,
+            message: "AI generation is currently switched off."
+          },
+          503,
+          origin
+        );
+      }
 
-            error:
-              "AI service is not configured."
+      if (!env.OPENAI_API_KEY) {
+        return json(
+          {
+            success: false,
+            error: "AI service is not configured."
           },
           500,
           origin
@@ -1298,28 +1171,18 @@ export default {
       CENTRAL CONVERSATION INTELLIGENCE
       */
 
-      if (
-        pathname === "/api/conversation"
-      ) {
-
-        const message =
-          getText(body.message);
-
+      if (pathname === "/api/conversation") {
+        const message = getText(body.message);
         const studio =
-          getText(body.studio) ||
-          "All-in-One";
+          getText(body.studio) || "All-in-One";
+        const history = getText(body.history);
 
-        const history =
-          getText(body.history);
-
-        const validationError =
-          validateCreativeInput(
-            message,
-            history
-          );
+        const validationError = validateCreativeInput(
+          message,
+          history
+        );
 
         if (validationError) {
-
           return json(
             {
               success: false,
@@ -1330,18 +1193,13 @@ export default {
           );
         }
 
-        const prompt =
-          buildConversationPrompt(
-            message,
-            studio,
-            history
-          );
+        const prompt = buildConversationPrompt(
+          message,
+          studio,
+          history
+        );
 
-        const content =
-          await callAI(
-            env,
-            prompt
-          );
+        const content = await callAI(env, prompt);
 
         return json(
           {
@@ -1359,25 +1217,17 @@ export default {
       */
 
       if (pathname === "/api/create") {
-
-        const message =
-          getText(body.message);
-
+        const message = getText(body.message);
         const studio =
-          getText(body.studio) ||
-          "All-in-One";
+          getText(body.studio) || "All-in-One";
+        const history = getText(body.history);
 
-        const history =
-          getText(body.history);
-
-        const validationError =
-          validateCreativeInput(
-            message,
-            history
-          );
+        const validationError = validateCreativeInput(
+          message,
+          history
+        );
 
         if (validationError) {
-
           return json(
             {
               success: false,
@@ -1388,18 +1238,13 @@ export default {
           );
         }
 
-        const prompt =
-          buildCreationPrompt(
-            message,
-            studio,
-            history
-          );
+        const prompt = buildCreationPrompt(
+          message,
+          studio,
+          history
+        );
 
-        const content =
-          await callAI(
-            env,
-            prompt
-          );
+        const content = await callAI(env, prompt);
 
         return json(
           {
@@ -1417,18 +1262,10 @@ export default {
       */
 
       if (pathname === "/api/generate") {
+        const type = getText(body.type);
+        const topic = getText(body.topic);
 
-        const type =
-          getText(body.type);
-
-        const topic =
-          getText(body.topic);
-
-        if (
-          !type ||
-          !CONTENT_PROMPTS[type]
-        ) {
-
+        if (!type || !CONTENT_PROMPTS[type]) {
           return json(
             {
               success: false,
@@ -1443,30 +1280,18 @@ export default {
           !topic ||
           topic.length > MAX_MESSAGE_LENGTH
         ) {
-
           return json(
             {
               success: false,
-
-              error:
-                "Enter a topic of up to 1000 characters."
+              error: "Enter a topic of up to 1000 characters."
             },
             400,
             origin
           );
         }
 
-        const prompt =
-          buildPrompt(
-            type,
-            topic
-          );
-
-        const content =
-          await callAI(
-            env,
-            prompt
-          );
+        const prompt = buildPrompt(type, topic);
+        const content = await callAI(env, prompt);
 
         return json(
           {
@@ -1487,9 +1312,7 @@ export default {
         404,
         origin
       );
-
     } catch (error) {
-
       console.error(
         "MEGA CREATOR AI Worker error:",
         error
@@ -1498,9 +1321,7 @@ export default {
       return json(
         {
           success: false,
-
-          error:
-            "Something went wrong. Please try again."
+          error: "Something went wrong. Please try again."
         },
         500,
         origin
